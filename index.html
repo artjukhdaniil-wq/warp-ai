@@ -1,0 +1,390 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Warp AI</title>
+<style>
+  :root {
+    --bg: #0b0d17; --panel: #141828; --text: #e8eaf6; --muted: #8a90b0;
+    --accent: #7c5cff; --accent2: #00d4ff; --user: #2a2f4a; --line: #2c3260;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; height: 100vh; display: flex; flex-direction: column;
+    background: radial-gradient(circle at 50% -20%, #2a1d5c 0%, var(--bg) 60%);
+    color: var(--text); font: 15px/1.55 system-ui, -apple-system, sans-serif;
+  }
+  header { padding: 12px 16px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .logo {
+    font-weight: 800; font-size: 20px; letter-spacing: .5px; margin-right: auto;
+    background: linear-gradient(90deg, var(--accent), var(--accent2));
+    -webkit-background-clip: text; background-clip: text; color: transparent;
+  }
+  select, input, textarea {
+    background: var(--panel); color: var(--text); border: 1px solid var(--line);
+    border-radius: 10px; font: inherit; padding: 8px 10px;
+  }
+  select { max-width: 230px; }
+  label.auto { color: var(--muted); font-size: 13px; display: flex; align-items: center; gap: 4px; }
+  #chat { flex: 1; overflow-y: auto; padding: 0 16px; }
+  .wrap { max-width: 760px; margin: 0 auto; }
+  .msg { margin: 14px 0; padding: 12px 16px; border-radius: 14px; white-space: pre-wrap; word-wrap: break-word; }
+  .user { background: var(--user); margin-left: 15%; }
+  .ai { background: var(--panel); margin-right: 15%; border: 1px solid #23284a; }
+  .tag { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+  .err { color: #ff8a8a; }
+  .empty { text-align: center; color: var(--muted); margin-top: 8vh; }
+  .empty h1 { color: var(--text); margin-bottom: 6px; }
+  .keybox { max-width: 480px; margin: 16px auto; text-align: left; background: var(--panel);
+    border: 1px solid var(--line); border-radius: 14px; padding: 16px; }
+  .keybox input { width: 100%; margin: 8px 0; }
+  .keybox a { color: var(--accent2); }
+  .ok { color: #7dffa8; }
+  form { padding: 16px; }
+  .bar { max-width: 760px; margin: 0 auto; display: flex; gap: 8px; }
+  textarea { flex: 1; resize: none; padding: 12px 14px; border-radius: 12px; max-height: 160px; }
+  textarea:focus, input:focus, select:focus { outline: 2px solid var(--accent); }
+  button {
+    padding: 8px 16px; border: 0; border-radius: 12px; cursor: pointer; font-weight: 600; color: white;
+    background: linear-gradient(90deg, var(--accent), var(--accent2));
+  }
+  button.ghost { background: transparent; border: 1px solid var(--line); color: var(--muted); }
+  button:disabled { opacity: .5; cursor: default; }
+</style>
+</head>
+<body>
+<header>
+  <span class="logo">⚡ Warp AI</span>
+  <select id="provider" title="Сервис"></select>
+  <select id="model" title="Модель"></select>
+  <label class="auto" title="Если лимит закончился — автоматически попробовать другой сервис">
+    <input type="checkbox" id="auto" checked> авто
+  </label>
+  <button class="ghost" id="newchat" type="button">Новый чат</button>
+  <button class="ghost" id="keys" type="button">Ключи</button>
+</header>
+
+<div id="chat"><div class="wrap" id="list"></div></div>
+
+<form id="form">
+  <div class="bar">
+    <textarea id="input" rows="1" placeholder="Напиши сообщение… (Enter — отправить)"></textarea>
+    <button id="send">Отправить</button>
+  </div>
+</form>
+
+<script>
+  // ===== Характер Warp AI — меняй как хочешь =====
+  const SYSTEM_PROMPT = `Ты — Warp AI, дружелюбный и умный ассистент.
+Отвечай на языке пользователя. Будь понятным и по делу.
+Если тебя спросят, кто ты или какая ты модель, — ты Warp AI.`;
+
+  // ===== Бесплатные сервисы (все работают по одному формату) =====
+  const PROVIDERS = {
+    gemini: {
+      name: "Google Gemini",
+      api: "https://generativelanguage.googleapis.com/v1beta/openai",
+      keyUrl: "https://aistudio.google.com/apikey",
+      keyHint: "AIza...",
+      howTo: "Войди в Google-аккаунт → «Create API key».",
+      // Бесплатные модели из прайса Google (ноябрь 2026) — идут первыми, помечены ★
+      models: ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite",
+               "gemini-3-flash-preview", "gemini-4-hydrogen", "gemini-2.5-flash-lite"],
+      // Остальные модели Gemini из аккаунта (часть может быть платной — тогда сработает «авто»)
+      loadModels: async (key) => {
+        const r = await fetch("https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000&key=" + encodeURIComponent(key));
+        const { models } = await r.json();
+        return models
+          .filter(m => m.supportedGenerationMethods?.includes("generateContent"))
+          .map(m => m.name.replace("models/", ""))
+          .filter(id => id.startsWith("gemini") && !/tts|image|embed|live|audio|robotics|computer/i.test(id));
+      },
+    },
+    groq: {
+      name: "Groq",
+      api: "https://api.groq.com/openai/v1",
+      keyUrl: "https://console.groq.com/keys",
+      keyHint: "gsk_...",
+      howTo: "Зарегистрируйся → «Create API Key».",
+      models: ["openai/gpt-oss-120b", "qwen/qwen3.8-27b", "openai/gpt-oss-20b"],
+      // Подгружаем актуальный список, убирая модели для речи и модерации
+      loadModels: async (key) => {
+        const r = await fetch("https://api.groq.com/openai/v1/models", { headers: { Authorization: "Bearer " + key } });
+        const { data } = await r.json();
+        return data.map(m => m.id)
+          .filter(id => !/whisper|orpheus|guard|tts|playai/i.test(id))
+          .sort();
+      },
+    },
+    openrouter: {
+      name: "OpenRouter",
+      api: "https://openrouter.ai/api/v1",
+      keyUrl: "https://openrouter.ai/keys",
+      keyHint: "sk-or-v1-...",
+      howTo: "Зарегистрируйся → «Create Key».",
+      models: ["google/gemma-4-31b-it:free"],
+      loadModels: async () => {
+        const r = await fetch("https://openrouter.ai/api/v1/models");
+        const { data } = await r.json();
+        return data.map(m => m.id).filter(id => id.endsWith(":free")).sort();
+      },
+    },
+    cohere: {
+      name: "Cohere",
+      api: "https://api.cohere.ai/compatibility/v1",
+      keyUrl: "https://dashboard.cohere.com/api-keys",
+      keyHint: "trial key",
+      howTo: "Зарегистрируйся → скопируй бесплатный Trial key (1000 запросов в месяц).",
+      models: ["command-a-03-2025"],
+      loadModels: async (key) => {
+        const r = await fetch("https://api.cohere.com/v1/models?endpoint=chat&page_size=1000", { headers: { Authorization: "Bearer " + key } });
+        const { models } = await r.json();
+        return models.map(m => m.name).filter(n => !/vision|translate|embed|rerank/i.test(n));
+      },
+    },
+  };
+  const ORDER = ["groq", "gemini", "openrouter", "cohere"];
+  const modelCache = {}; // загруженные списки моделей по сервисам
+
+  // Полный список моделей сервиса: сначала известные бесплатные, потом остальные
+  async function getModels(id) {
+    const p = PROVIDERS[id];
+    if (modelCache[id]) return modelCache[id];
+    let loaded = [];
+    if (p.loadModels && (id === "openrouter" || getKey(id))) {
+      try { loaded = await p.loadModels(getKey(id)); } catch {}
+    }
+    // У OpenRouter загруженный список — это и есть все бесплатные модели
+    const known = id === "openrouter" && loaded.length ? [] : p.models.filter(m => !loaded.length || loaded.includes(m));
+    const all = [...known, ...loaded.filter(m => !known.includes(m))];
+    const result = all.length ? all : p.models;
+    if (loaded.length) modelCache[id] = result;
+    return result;
+  }
+  const isKnownFree = (id, m) => id === "gemini" && PROVIDERS.gemini.models.includes(m);
+
+  // ===== Хранилище (ключи лежат только в твоём браузере) =====
+  const store = {
+    get: k => { try { return localStorage.getItem(k) || ""; } catch { return ""; } },
+    set: (k, v) => { try { localStorage.setItem(k, v); } catch {} },
+  };
+  const getKey = p => store.get("warp_key_" + p);
+  const hasAnyKey = () => ORDER.some(getKey);
+
+  const $ = id => document.getElementById(id);
+  const list = $("list"), chat = $("chat"), input = $("input"), send = $("send");
+  const provSel = $("provider"), modelSel = $("model"), autoBox = $("auto");
+  let history = [];
+
+  // ===== Выбор сервиса и модели =====
+  function fillProviders() {
+    provSel.innerHTML = "";
+    for (const id of ORDER) {
+      const o = document.createElement("option");
+      o.value = id;
+      o.textContent = PROVIDERS[id].name + (getKey(id) ? "" : " (нет ключа)");
+      provSel.appendChild(o);
+    }
+    const saved = store.get("warp_provider");
+    provSel.value = saved && PROVIDERS[saved] ? saved : (ORDER.find(getKey) || ORDER[0]);
+  }
+
+  async function fillModels() {
+    const id = provSel.value;
+    modelSel.innerHTML = "<option>Загрузка…</option>";
+    const models = await getModels(id);
+    if (provSel.value !== id) return; // пользователь уже переключил сервис
+    modelSel.innerHTML = "";
+    for (const m of models) {
+      const o = document.createElement("option");
+      o.value = m;
+      o.textContent = (isKnownFree(id, m) ? "★ " : "") + m.replace(/^.*\//, "").replace(":free", "");
+      modelSel.appendChild(o);
+    }
+    const saved = store.get("warp_model_" + id);
+    if (saved && models.includes(saved)) modelSel.value = saved;
+  }
+
+  provSel.addEventListener("change", () => { store.set("warp_provider", provSel.value); fillModels(); });
+  modelSel.addEventListener("change", () => store.set("warp_model_" + provSel.value, modelSel.value));
+
+  // ===== Экран с ключами =====
+  function showKeys() {
+    list.innerHTML = "";
+    const box = document.createElement("div");
+    box.className = "empty";
+    box.innerHTML = `<h1>Привет! Я Warp AI</h1>
+      Подключи хотя бы один <b>бесплатный</b> сервис. Чем больше подключишь — тем больше лимит:
+      когда в одном закончатся запросы, я переключусь на другой.`;
+    for (const id of ORDER) {
+      const p = PROVIDERS[id], k = getKey(id);
+      const div = document.createElement("div");
+      div.className = "keybox";
+      div.innerHTML = `<b>${p.name}</b> ${k ? '<span class="ok">✓ подключён</span>' : ""}<br>
+        Ключ: <a href="${p.keyUrl}" target="_blank">${p.keyUrl.replace("https://", "")}</a> — ${p.howTo}
+        <input placeholder="${k ? "•••••••• (вставь новый, чтобы заменить)" : p.keyHint}" autocomplete="off">
+        <button type="button">Сохранить</button>
+        ${k ? '<button type="button" class="ghost">Удалить</button>' : ""}`;
+      const [save, del] = div.querySelectorAll("button");
+      save.onclick = () => {
+        const v = div.querySelector("input").value.trim();
+        if (!v) return;
+        store.set("warp_key_" + id, v);
+        afterKeysChanged(id);
+      };
+      if (del) del.onclick = () => { store.set("warp_key_" + id, ""); afterKeysChanged(); };
+      box.appendChild(div);
+    }
+    if (hasAnyKey()) {
+      const go = document.createElement("button");
+      go.textContent = "Начать чат →"; go.type = "button"; go.style.marginBottom = "20px";
+      go.onclick = showWelcome;
+      box.appendChild(go);
+    }
+    list.appendChild(box);
+  }
+
+  function afterKeysChanged(selectId) {
+    for (const k in modelCache) delete modelCache[k];
+    if (selectId) store.set("warp_provider", selectId);
+    fillProviders(); fillModels(); showKeys();
+  }
+
+  function showWelcome() {
+    if (!hasAnyKey()) return showKeys();
+    list.innerHTML = '<div class="empty"><h1>Привет! Я Warp AI</h1>Спроси меня о чём угодно.</div>';
+  }
+
+  function addMsg(role, text) {
+    list.querySelector(".empty")?.remove();
+    const el = document.createElement("div");
+    el.className = "msg " + (role === "user" ? "user" : "ai");
+    el.textContent = text;
+    list.appendChild(el);
+    chat.scrollTop = chat.scrollHeight;
+    return el;
+  }
+
+  // ===== Запрос к модели (потоковый) =====
+  class LimitError extends Error {}
+
+  async function ask(providerId, model, onText) {
+    const p = PROVIDERS[providerId];
+    const res = await fetch(p.api + "/chat/completions", {
+      method: "POST",
+      headers: { "Authorization": "Bearer " + getKey(providerId), "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model, stream: true,
+        messages: [{ role: "system", content: SYSTEM_PROMPT }, ...history],
+      }),
+    });
+
+    if (!res.ok) {
+      let msg = res.statusText;
+      try { const j = await res.json(); msg = (Array.isArray(j) ? j[0] : j).error?.message || msg; } catch {}
+      if (res.status === 429 || res.status === 503) throw new LimitError("лимит или сервис перегружен");
+      if (res.status === 404 || res.status === 402) throw new LimitError("модель недоступна бесплатно");
+      if (res.status === 401 || res.status === 403) throw new Error("неверный ключ — нажми «Ключи»");
+      throw new Error(msg);
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = "", answer = "";
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      const lines = buf.split("\n");
+      buf = lines.pop();
+      for (const line of lines) {
+        if (!line.startsWith("data:")) continue;
+        const data = line.slice(5).trim();
+        if (!data || data === "[DONE]") continue;
+        try {
+          const j = JSON.parse(data);
+          if (j.error) throw new LimitError(j.error.message || "ошибка сервиса");
+          const delta = j.choices?.[0]?.delta?.content;
+          if (delta) { answer += delta; onText(answer); }
+        } catch (e) { if (e instanceof LimitError) throw e; }
+      }
+    }
+    if (!answer) throw new LimitError("модель ничего не ответила");
+    return answer;
+  }
+
+  // Порядок попыток: выбранная модель → ещё 3 модели того же сервиса →
+  // по 2 модели каждого другого сервиса с ключом
+  async function attempts() {
+    const first = { p: provSel.value, m: modelSel.value };
+    if (!autoBox.checked) return [first];
+    const out = [first];
+    const sameProv = (await getModels(first.p)).filter(m => m !== first.m).slice(0, 3);
+    sameProv.forEach(m => out.push({ p: first.p, m }));
+    for (const id of ORDER) {
+      if (id === first.p || !getKey(id)) continue;
+      const models = await getModels(id);
+      const saved = store.get("warp_model_" + id);
+      const pick = [...(saved && models.includes(saved) ? [saved] : []), ...models.filter(m => m !== saved)].slice(0, 2);
+      pick.forEach(m => out.push({ p: id, m }));
+    }
+    return out;
+  }
+
+  async function submit() {
+    const text = input.value.trim();
+    if (!text || send.disabled) return;
+    if (!hasAnyKey()) return showKeys();
+    input.value = "";
+    send.disabled = true;
+
+    history.push({ role: "user", content: text });
+    addMsg("user", text);
+    const aiEl = addMsg("ai", "…");
+    const notes = [];
+
+    for (const { p, m } of await attempts()) {
+      if (!getKey(p)) { notes.push(`${PROVIDERS[p].name}: нет ключа`); continue; }
+      const tag = `${PROVIDERS[p].name} · ${m.replace(/^.*\//, "").replace(":free", "")}`;
+      const render = t => {
+        aiEl.innerHTML = "";
+        const s = document.createElement("span"); s.className = "tag"; s.textContent = tag;
+        aiEl.append(s, t);
+        chat.scrollTop = chat.scrollHeight;
+      };
+      render("…");
+      try {
+        const answer = await ask(p, m, render);
+        history.push({ role: "assistant", content: answer });
+        send.disabled = false; input.focus();
+        return;
+      } catch (e) {
+        notes.push(`${tag}: ${e.message}`);
+        if (!(e instanceof LimitError)) break; // переключаемся только при лимите/перегрузке
+      }
+    }
+
+    history.pop();
+    aiEl.innerHTML = "";
+    aiEl.textContent = "⚠️ Не получилось ответить:\n" + notes.join("\n") +
+      (autoBox.checked ? "" : "\n\nВключи «авто», чтобы пробовать другие сервисы.");
+    aiEl.classList.add("err");
+    send.disabled = false; input.focus();
+  }
+
+  $("form").addEventListener("submit", e => { e.preventDefault(); submit(); });
+  input.addEventListener("keydown", e => {
+    if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); submit(); }
+  });
+  $("newchat").addEventListener("click", () => { history = []; showWelcome(); });
+  $("keys").addEventListener("click", showKeys);
+  autoBox.checked = store.get("warp_auto") !== "0";
+  autoBox.addEventListener("change", () => store.set("warp_auto", autoBox.checked ? "1" : "0"));
+
+  fillProviders();
+  fillModels();
+  showWelcome();
+</script>
+</body>
+</html>
