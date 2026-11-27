@@ -11,9 +11,35 @@
   }
   * { box-sizing: border-box; }
   body {
-    margin: 0; height: 100vh; display: flex; flex-direction: column;
+    margin: 0; height: 100vh; height: 100dvh; display: flex;
     background: radial-gradient(circle at 50% -20%, #2a1d5c 0%, var(--bg) 60%);
     color: var(--text); font: 15px/1.55 system-ui, -apple-system, sans-serif;
+  }
+  .main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+  /* ----- Боковая панель с чатами ----- */
+  aside {
+    width: 260px; flex-shrink: 0; display: flex; flex-direction: column; gap: 8px;
+    background: rgba(10, 12, 24, .85); border-right: 1px solid #1c2040; padding: 12px;
+  }
+  #chats { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 2px; }
+  .chatitem {
+    display: flex; align-items: center; gap: 4px; padding: 8px 10px; border-radius: 10px;
+    cursor: pointer; color: var(--muted);
+  }
+  .chatitem:hover { background: #161a30; }
+  .chatitem.active { background: #1f2442; color: var(--text); }
+  .chatitem .t { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .chatitem .b { background: none; border: 0; padding: 2px 4px; color: var(--muted); opacity: 0; font-size: 13px; }
+  .chatitem:hover .b, .chatitem.active .b { opacity: 1; }
+  .chatitem .b:hover { color: var(--text); }
+  .group { font-size: 11px; text-transform: uppercase; letter-spacing: .5px; color: #5c6285; margin: 10px 10px 2px; }
+  .sidebtns { display: flex; gap: 6px; }
+  .sidebtns button { flex: 1; font-size: 12px; padding: 6px; }
+  #menu { display: none; }
+  @media (max-width: 760px) {
+    aside { position: fixed; inset: 0 auto 0 0; z-index: 10; transform: translateX(-100%); transition: transform .2s; }
+    aside.open { transform: none; box-shadow: 0 0 40px #000; }
+    #menu { display: inline-block; }
   }
   header { padding: 12px 16px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .logo {
@@ -54,14 +80,25 @@
 </style>
 </head>
 <body>
+<aside id="side">
+  <button id="newchat" type="button">+ Новый чат</button>
+  <div id="chats"></div>
+  <div class="sidebtns">
+    <button class="ghost" id="export" type="button" title="Сохранить все чаты в файл">⬇ Экспорт</button>
+    <button class="ghost" id="import" type="button" title="Загрузить чаты из файла">⬆ Импорт</button>
+    <input type="file" id="importfile" accept=".json,application/json" hidden>
+  </div>
+</aside>
+
+<div class="main">
 <header>
+  <button class="ghost" id="menu" type="button" title="Чаты">☰</button>
   <span class="logo">⚡ Warp AI</span>
   <select id="provider" title="Сервис"></select>
   <select id="model" title="Модель"></select>
   <label class="auto" title="Если лимит закончился — автоматически попробовать другой сервис">
     <input type="checkbox" id="auto" checked> авто
   </label>
-  <button class="ghost" id="newchat" type="button">Новый чат</button>
   <button class="ghost" id="keys" type="button">Ключи</button>
 </header>
 
@@ -73,12 +110,27 @@
     <button id="send">Отправить</button>
   </div>
 </form>
+</div>
 
 <script>
   // ===== Характер Warp AI — меняй как хочешь =====
   const SYSTEM_PROMPT = `Ты — Warp AI, дружелюбный и умный ассистент.
 Отвечай на языке пользователя. Будь понятным и по делу.
 Если тебя спросят, кто ты или какая ты модель, — ты Warp AI.`;
+
+  // Каждый раз добавляем настоящую дату и время, чтобы модель не жила «в прошлом»
+  function systemPrompt() {
+    const now = new Date();
+    const date = now.toLocaleDateString("ru-RU", { weekday: "long", day: "numeric", month: "long", year: "numeric" });
+    const time = now.toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" });
+    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    return `${SYSTEM_PROMPT}
+
+ТЕКУЩАЯ ДАТА: сегодня ${date}, сейчас ${time} (часовой пояс ${tz}). Год сейчас — ${now.getFullYear()}.
+Это точная дата, всегда считай её сегодняшней — даже если по твоим знаниям сейчас более ранний год.
+Твои знания закончились раньше этой даты. Если спрашивают о событиях, ценах, версиях или новостях,
+которые могли измениться, честно предупреди, что твои сведения могут быть устаревшими.`;
+  }
 
   // ===== Бесплатные сервисы (все работают по одному формату) =====
   const PROVIDERS = {
@@ -175,7 +227,113 @@
   const $ = id => document.getElementById(id);
   const list = $("list"), chat = $("chat"), input = $("input"), send = $("send");
   const provSel = $("provider"), modelSel = $("model"), autoBox = $("auto");
-  let history = [];
+
+  // ===== Сохранение чатов =====
+  // Чат: { id, title, created, updated, messages: [{ role, content, tag? }] }
+  let chats = [];
+  try { chats = JSON.parse(store.get("warp_chats") || "[]"); } catch { chats = []; }
+  let currentId = null;
+  const current = () => chats.find(c => c.id === currentId);
+
+  function saveChats() {
+    try { localStorage.setItem("warp_chats", JSON.stringify(chats)); }
+    catch { alertBox("⚠️ Память браузера заполнена — удали старые чаты или сделай «Экспорт»."); }
+  }
+  function alertBox(text) {
+    const el = addMsg("ai", text); el.classList.add("err");
+  }
+
+  function renderChatList() {
+    const box = $("chats");
+    box.innerHTML = "";
+    const sorted = [...chats].sort((a, b) => b.updated - a.updated);
+    const day = 86400000, today = new Date().setHours(0, 0, 0, 0);
+    const groupOf = t => t >= today ? "Сегодня" : t >= today - day ? "Вчера"
+      : t >= today - 7 * day ? "За неделю" : t >= today - 30 * day ? "За месяц" : "Раньше";
+    let lastGroup = "";
+    for (const c of sorted) {
+      const g = groupOf(c.updated);
+      if (g !== lastGroup) {
+        const h = document.createElement("div"); h.className = "group"; h.textContent = g;
+        box.appendChild(h); lastGroup = g;
+      }
+      const item = document.createElement("div");
+      item.className = "chatitem" + (c.id === currentId ? " active" : "");
+      const t = document.createElement("span"); t.className = "t"; t.textContent = c.title; t.title = c.title;
+      const ren = document.createElement("button"); ren.className = "b"; ren.textContent = "✏️"; ren.title = "Переименовать";
+      const del = document.createElement("button"); del.className = "b"; del.textContent = "🗑"; del.title = "Удалить";
+      item.append(t, ren, del);
+      item.onclick = () => openChat(c.id);
+      ren.onclick = e => {
+        e.stopPropagation();
+        const inp = document.createElement("input");
+        inp.value = c.title; inp.style.cssText = "flex:1;padding:2px 6px;min-width:0";
+        t.replaceWith(inp); inp.focus(); inp.select();
+        const done = () => { c.title = inp.value.trim() || c.title; saveChats(); renderChatList(); };
+        inp.onkeydown = ev => { if (ev.key === "Enter") done(); if (ev.key === "Escape") renderChatList(); };
+        inp.onblur = done; inp.onclick = ev => ev.stopPropagation();
+      };
+      del.onclick = e => {
+        e.stopPropagation();
+        if (del.dataset.sure) {
+          chats = chats.filter(x => x.id !== c.id); saveChats();
+          if (currentId === c.id) newChat(); else renderChatList();
+        } else { del.dataset.sure = "1"; del.textContent = "Удалить?"; setTimeout(() => renderChatList(), 3000); }
+      };
+      box.appendChild(item);
+    }
+    if (!chats.length) box.innerHTML = '<div class="group" style="text-transform:none">Пока нет чатов</div>';
+  }
+
+  function renderMessages() {
+    const c = current();
+    if (!c || !c.messages.length) return showWelcome();
+    list.innerHTML = "";
+    for (const m of c.messages) {
+      const el = addMsg(m.role, "");
+      if (m.tag) { const s = document.createElement("span"); s.className = "tag"; s.textContent = m.tag; el.append(s); }
+      el.append(m.content);
+    }
+  }
+
+  function openChat(id) {
+    if (send.disabled) return; // идёт ответ — не переключаемся
+    currentId = id; store.set("warp_current", id);
+    renderChatList(); renderMessages();
+    $("side").classList.remove("open");
+  }
+
+  function newChat() {
+    if (send.disabled) return;
+    currentId = null; store.set("warp_current", "");
+    renderChatList(); showWelcome();
+    $("side").classList.remove("open");
+    input.focus();
+  }
+
+  // Экспорт / импорт всех чатов в файл
+  $("export").onclick = () => {
+    const blob = new Blob([JSON.stringify(chats, null, 2)], { type: "application/json" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = `warp-ai-chats-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click(); URL.revokeObjectURL(a.href);
+  };
+  $("import").onclick = () => $("importfile").click();
+  $("importfile").onchange = async e => {
+    const file = e.target.files[0]; if (!file) return;
+    try {
+      const data = JSON.parse(await file.text());
+      if (!Array.isArray(data)) throw 0;
+      const ids = new Set(chats.map(c => c.id));
+      const added = data.filter(c => c && c.id && Array.isArray(c.messages) && !ids.has(c.id));
+      chats.push(...added); saveChats(); renderChatList();
+      alertBox(`✓ Загружено чатов: ${added.length}`);
+      list.lastChild.classList.remove("err");
+    } catch { alertBox("⚠️ Это не файл с чатами Warp AI."); }
+    e.target.value = "";
+  };
+  $("menu").onclick = () => $("side").classList.toggle("open");
 
   // ===== Выбор сервиса и модели =====
   function fillProviders() {
@@ -239,7 +397,7 @@
     if (hasAnyKey()) {
       const go = document.createElement("button");
       go.textContent = "Начать чат →"; go.type = "button"; go.style.marginBottom = "20px";
-      go.onclick = showWelcome;
+      go.onclick = renderMessages;
       box.appendChild(go);
     }
     list.appendChild(box);
@@ -269,14 +427,15 @@
   // ===== Запрос к модели (потоковый) =====
   class LimitError extends Error {}
 
-  async function ask(providerId, model, onText) {
+  async function ask(providerId, model, messages, onText) {
     const p = PROVIDERS[providerId];
     const res = await fetch(p.api + "/chat/completions", {
       method: "POST",
       headers: { "Authorization": "Bearer " + getKey(providerId), "Content-Type": "application/json" },
       body: JSON.stringify({
         model, stream: true,
-        messages: [{ role: "system", content: SYSTEM_PROMPT }, ...history],
+        messages: [{ role: "system", content: systemPrompt() },
+                   ...messages.map(m => ({ role: m.role, content: m.content }))],
       }),
     });
 
@@ -339,7 +498,16 @@
     input.value = "";
     send.disabled = true;
 
-    history.push({ role: "user", content: text });
+    // Новый чат создаётся при первом сообщении
+    let c = current();
+    if (!c) {
+      c = { id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
+            title: text.replace(/\s+/g, " ").slice(0, 40), created: Date.now(), updated: Date.now(), messages: [] };
+      chats.push(c); currentId = c.id; store.set("warp_current", c.id);
+    }
+    c.messages.push({ role: "user", content: text });
+    c.updated = Date.now();
+    saveChats(); renderChatList();
     addMsg("user", text);
     const aiEl = addMsg("ai", "…");
     const notes = [];
@@ -355,8 +523,10 @@
       };
       render("…");
       try {
-        const answer = await ask(p, m, render);
-        history.push({ role: "assistant", content: answer });
+        const answer = await ask(p, m, c.messages, render);
+        c.messages.push({ role: "assistant", content: answer, tag });
+        c.updated = Date.now();
+        saveChats(); renderChatList();
         send.disabled = false; input.focus();
         return;
       } catch (e) {
@@ -365,7 +535,11 @@
       }
     }
 
-    history.pop();
+    // Ответа нет — убираем вопрос из сохранённого чата (текст вернём в поле ввода)
+    c.messages.pop();
+    if (!c.messages.length) { chats = chats.filter(x => x !== c); currentId = null; }
+    saveChats(); renderChatList();
+    if (!input.value) input.value = text;
     aiEl.innerHTML = "";
     aiEl.textContent = "⚠️ Не получилось ответить:\n" + notes.join("\n") +
       (autoBox.checked ? "" : "\n\nВключи «авто», чтобы пробовать другие сервисы.");
@@ -377,14 +551,17 @@
   input.addEventListener("keydown", e => {
     if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); submit(); }
   });
-  $("newchat").addEventListener("click", () => { history = []; showWelcome(); });
+  $("newchat").addEventListener("click", newChat);
   $("keys").addEventListener("click", showKeys);
   autoBox.checked = store.get("warp_auto") !== "0";
   autoBox.addEventListener("change", () => store.set("warp_auto", autoBox.checked ? "1" : "0"));
 
   fillProviders();
   fillModels();
-  showWelcome();
+  // Открываем последний чат, с которым работали
+  const last = store.get("warp_current");
+  if (last && chats.some(c => c.id === last)) { currentId = last; renderChatList(); renderMessages(); }
+  else { renderChatList(); showWelcome(); }
 </script>
 </body>
 </html>
